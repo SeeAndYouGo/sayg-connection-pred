@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass
-from functools import lru_cache
 from threading import RLock
 from typing import Any
 
 import numpy as np
 import pandas as pd
+from cachetools import TTLCache
 from sqlalchemy import text
 
 from scripts import analyze_congestion_formula as acf
@@ -17,6 +17,11 @@ from scripts import prediction_store
 
 SUPPORTED_HORIZONS = (10, 20, 30, 60)
 RECENT_OFFSETS = (0, 15, 30, 45, 60)
+
+_SLOT_CACHE_MAXSIZE = 10000
+_SLOT_CACHE_TTL_SEC = 4200
+_PREDICT_CACHE_MAXSIZE = 512
+_PREDICT_CACHE_TTL_SEC = 600
 
 
 @dataclass(frozen=True)
@@ -53,9 +58,16 @@ class PredictionService:
         self.model_key = model_key
         self._state_lock = RLock()
         self.engine = data_backend.build_engine()
-        self._slot_cache: dict[tuple[str, str], float | None] = {}
+        self._slot_cache: TTLCache = TTLCache(
+            maxsize=_SLOT_CACHE_MAXSIZE, ttl=_SLOT_CACHE_TTL_SEC
+        )
         self._slot_cache_hits = 0
         self._slot_cache_misses = 0
+        self._predict_cache: TTLCache = TTLCache(
+            maxsize=_PREDICT_CACHE_MAXSIZE, ttl=_PREDICT_CACHE_TTL_SEC
+        )
+        self._predict_cache_hits = 0
+        self._predict_cache_misses = 0
         self._reload_assets()
         self._prewarm_connection()
 
@@ -99,21 +111,25 @@ class PredictionService:
         self._slot_cache.clear()
         self._slot_cache_hits = 0
         self._slot_cache_misses = 0
-        self._predict_cached.cache_clear()
+        self._predict_cache.clear()
+        self._predict_cache_hits = 0
+        self._predict_cache_misses = 0
 
     def cache_info(self) -> dict[str, Any]:
-        predict_info = self._predict_cached.cache_info()
         return {
             "slot_cache": {
                 "hits": self._slot_cache_hits,
                 "misses": self._slot_cache_misses,
                 "currsize": len(self._slot_cache),
+                "maxsize": self._slot_cache.maxsize,
+                "ttl_sec": self._slot_cache.ttl,
             },
             "prediction_cache": {
-                "hits": predict_info.hits,
-                "misses": predict_info.misses,
-                "maxsize": predict_info.maxsize,
-                "currsize": predict_info.currsize,
+                "hits": self._predict_cache_hits,
+                "misses": self._predict_cache_misses,
+                "currsize": len(self._predict_cache),
+                "maxsize": self._predict_cache.maxsize,
+                "ttl_sec": self._predict_cache.ttl,
             },
         }
 
@@ -165,11 +181,6 @@ class PredictionService:
         }
 
     _SLOT_SETTLE = pd.Timedelta(minutes=5)
-
-    @staticmethod
-    def _is_historical_timestamp(ts: pd.Timestamp) -> bool:
-        today_seoul = pd.Timestamp.now(tz="Asia/Seoul").date()
-        return ts.date() < today_seoul
 
     def _fetch_slots(
         self, restaurant: str, slot_timestamps: list[pd.Timestamp]
@@ -378,18 +389,6 @@ class PredictionService:
             "results": results,
         }
 
-    @lru_cache(maxsize=8192)
-    def _predict_cached(
-        self,
-        restaurant: str,
-        observed_at_iso: str,
-        current_count: float,
-        horizons: tuple[int, ...],
-        debug: bool,
-    ) -> dict[str, Any]:
-        observed_at = pd.Timestamp(observed_at_iso)
-        return self._predict_impl(restaurant, observed_at, current_count, horizons, debug)
-
     def predict(
         self,
         restaurant: str,
@@ -401,21 +400,25 @@ class PredictionService:
         ts = pd.Timestamp(observed_at)
         observed_at = ts.tz_localize(None) if ts.tzinfo else ts
         normalized_horizons = tuple(sorted(set(horizons)))
+        cache_key = (
+            restaurant,
+            observed_at.isoformat(),
+            float(current_count),
+            normalized_horizons,
+            debug,
+        )
         with self._state_lock:
-            if self._is_historical_timestamp(observed_at):
-                return copy.deepcopy(
-                    self._predict_cached(
-                        restaurant,
-                        observed_at.isoformat(),
-                        float(current_count),
-                        normalized_horizons,
-                        debug,
-                    )
-                )
-            return self._predict_impl(
+            cached = self._predict_cache.get(cache_key)
+            if cached is not None:
+                self._predict_cache_hits += 1
+                return copy.deepcopy(cached)
+            self._predict_cache_misses += 1
+            result = self._predict_impl(
                 restaurant,
                 observed_at,
                 float(current_count),
                 normalized_horizons,
                 debug,
             )
+            self._predict_cache[cache_key] = result
+            return copy.deepcopy(result)

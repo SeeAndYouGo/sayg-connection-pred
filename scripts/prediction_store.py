@@ -27,6 +27,7 @@ except ImportError:
 MODEL_KEY = "cafeteria_congestion_prediction"
 _ASSET_CACHE_DIR = Path("analysis_outputs_simplified_review/_asset_cache")
 _ACTIVE_POINTER = _ASSET_CACHE_DIR / "active.txt"
+_ASSET_CACHE_KEEP = 3
 
 
 def _asset_cache_path(version_id: int) -> Path:
@@ -70,6 +71,34 @@ def _write_active_pointer(version_id: int) -> None:
     tmp = _ACTIVE_POINTER.with_suffix(".txt.tmp")
     tmp.write_text(str(version_id))
     tmp.replace(_ACTIVE_POINTER)
+
+
+def _prune_old_asset_caches(active_version_id: int, keep: int = _ASSET_CACHE_KEEP) -> None:
+    if not _ASSET_CACHE_DIR.exists():
+        return
+    versions: list[tuple[int, Path]] = []
+    for path in _ASSET_CACHE_DIR.glob("v*.pkl"):
+        stem = path.stem
+        if not stem.startswith("v"):
+            continue
+        try:
+            vid = int(stem[1:])
+        except ValueError:
+            continue
+        versions.append((vid, path))
+    versions.sort(key=lambda item: item[0], reverse=True)
+    keep_ids = {active_version_id}
+    for vid, _ in versions:
+        if len(keep_ids) >= keep:
+            break
+        keep_ids.add(vid)
+    for vid, path in versions:
+        if vid in keep_ids:
+            continue
+        try:
+            path.unlink()
+        except OSError:
+            pass
 
 
 def active_model_version_id(engine, model_key: str = MODEL_KEY) -> int | None:
@@ -325,6 +354,7 @@ def persist_new_active_model(
     }
     _save_asset_cache(model_version_id, result, holiday_df)
     _write_active_pointer(model_version_id)
+    _prune_old_asset_caches(model_version_id)
     return result
 
 
