@@ -1,0 +1,17 @@
+# env / secrets
+.env
+
+# local editor / tool settings
+.claude/settings.local.json
+
+# python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# OS
+.DS_Store
+
+# runtime asset cache (regenerated from DB / retrain)
+analysis_outputs_simplified_review/_asset_cache/
