@@ -12,9 +12,15 @@ from api.prediction_service import PredictionService
 
 class PredictionRequest(BaseModel):
     restaurant: str = Field(..., description="학생식당 이름")
-    observed_at: str = Field(..., description="현재 관측 시각 ISO8601")
-    current_count: float = Field(..., ge=0, description="현재 혼잡도")
-    horizons: list[int] = Field(..., description="예측 horizon 목록. 예: [10,20,30,60]")
+    observed_at: str = Field(..., description="현재 관측 시각 ISO8601. 5분 슬롯으로 반올림해 사용한다.")
+    current_count: Optional[float] = Field(
+        None,
+        ge=0,
+        description="현재 혼잡도. 값을 모르면 0이 아니라 생략(null)할 것. 생략하면 평소 기준선으로 대체한다.",
+    )
+    horizons: list[int] = Field(
+        ..., min_length=1, description="예측 horizon 목록. 예: [10,20,30,60]"
+    )
     debug: bool = Field(False, description="항별 분해값 포함 여부")
 
 
